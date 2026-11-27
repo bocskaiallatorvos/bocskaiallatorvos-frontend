@@ -3,47 +3,56 @@ import fetch from "node-fetch";
 
 const WP = "https://api.bocskaiallatorvos.hu/wp-json/wp/v2";
 const BASE = "https://bocskaiallatorvos.hu";
+const CACHE_PATH = "./dist/cms-cache.json";
 
-async function fetchAll(endpoint) {
-  const url = `${WP}/${endpoint}?per_page=100&_fields=slug,modified,modified_gmt,categories,meta`;
+const HEADERS = {
+  "User-Agent": "Mozilla/5.0 (compatible; BocskaiBuild/1.0)",
+  Accept: "application/json",
+};
 
-  const res = await fetch(url, {
-    headers: {
-      Accept: "application/json",
-      "User-Agent": "Render sitemap generator",
-    },
-  });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  const contentType = res.headers.get("content-type") || "";
-  const text = await res.text();
+async function fetchJson(url, retries = 3) {
+  for (let attempt = 1; attempt <= retries; attempt++) {
+    try {
+      const res = await fetch(url, {
+        headers: HEADERS,
+        signal: AbortSignal.timeout(30000),
+      });
+      const contentType = res.headers.get("content-type") || "";
+      const text = await res.text();
 
-  if (!res.ok) {
-    throw new Error(
-      `HTTP ${res.status} ${res.statusText} - ${url}\n\n${text.slice(0, 500)}`
-    );
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status} ${res.statusText}: ${text.slice(0, 200)}`);
+      }
+      if (!contentType.includes("application/json")) {
+        throw new Error(`Nem JSON válasz (${contentType}): ${text.slice(0, 200)}`);
+      }
+      return JSON.parse(text);
+    } catch (err) {
+      console.warn(`⚠️ ${attempt}/${retries}. próbálkozás sikertelen: ${err.message} (${url})`);
+      if (attempt === retries) throw err;
+      await sleep(attempt * 2000);
+    }
   }
+}
 
-  if (!contentType.includes("application/json")) {
-    throw new Error(
-      `Nem JSON válasz jött: ${url}\nContent-Type: ${contentType}\n\n${text.slice(0, 500)}`
-    );
+async function fetchAll(endpoint, perPage = 100) {
+  const all = [];
+  for (let page = 1; ; page++) {
+    const url = `${WP}/${endpoint}?per_page=${perPage}&page=${page}&_fields=slug,modified,modified_gmt,categories,meta`;
+    const items = await fetchJson(url);
+    all.push(...items);
+    if (items.length < perPage) break;
+    await sleep(300);
   }
-
-  try {
-    return JSON.parse(text);
-  } catch (err) {
-    throw new Error(
-      `Hibás JSON válasz: ${url}\n\n${text.slice(0, 500)}`
-    );
-  }
+  return all;
 }
 
 function mapCategoryToPath(post) {
   const cats = post.categories || [];
-
   if (cats.includes(3)) return `/szolgaltatasok/${post.slug}`;
   if (cats.includes(8)) return `/blog/${post.slug}`;
-
   return null;
 }
 
@@ -57,26 +66,39 @@ function formatLastmod(item) {
   return new Date(`${item.modified_gmt}Z`).toISOString();
 }
 
-async function run() {
-  const pages = await fetchAll("pages");
-  const posts = await fetchAll("posts");
+async function loadContent() {
+  try {
+    const pages = await fetchAll("pages");
+    await sleep(300);
+    const posts = await fetchAll("posts");
+    return { pages, posts };
+  } catch (err) {
+    console.error(`❌ WordPress lekérés végleg sikertelen: ${err.message}`);
 
-  const pageUrls = pages
-    .filter(pageIncluded)
-    .map((p) => ({
-      loc: `${BASE}/${p.slug}`,
-      lastmod: formatLastmod(p),
-    }));
+    if (fs.existsSync(CACHE_PATH)) {
+      const cache = JSON.parse(fs.readFileSync(CACHE_PATH, "utf8"));
+      console.warn("♻️ Sitemap a cms-cache.json adataiból készül (lehet elavult)");
+      return { pages: cache.pages || [], posts: cache.posts || [] };
+    }
+
+    console.error("Nincs cache fájl, a build leáll.");
+    process.exit(1);
+  }
+}
+
+async function run() {
+  const { pages, posts } = await loadContent();
+
+  const pageUrls = pages.filter(pageIncluded).map((p) => ({
+    loc: `${BASE}/${p.slug}`,
+    lastmod: formatLastmod(p),
+  }));
 
   const postUrls = posts
     .map((p) => {
       const path = mapCategoryToPath(p);
       if (!path) return null;
-
-      return {
-        loc: `${BASE}${path}`,
-        lastmod: formatLastmod(p),
-      };
+      return { loc: `${BASE}${path}`, lastmod: formatLastmod(p) };
     })
     .filter(Boolean);
 
@@ -87,8 +109,7 @@ async function run() {
 ${urls
   .map(
     (u) => `<url>
-  <loc>${u.loc}</loc>
-  <lastmod>${u.lastmod}</lastmod>
+  <loc>${u.loc}</loc>${u.lastmod ? `\n  <lastmod>${u.lastmod}</lastmod>` : ""}
 </url>`
   )
   .join("\n")}
